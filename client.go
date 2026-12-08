@@ -1837,15 +1837,43 @@ func (c *Client) doSetup(
 				return nil, liberrors.ErrClientUDPPortsNotConsecutive{}
 			}
 
+			// Some servers ignore the requested client_port and unicast RTP to
+			// the port declared in the SDP m= line. In any-port mode the client
+			// would bind an ephemeral port and never receive them, so bind the
+			// SDP-declared port when no explicit port was requested.
+			bindRTPPort := rtpPort
+			bindRTCPPort := rtcpPort
+			bindFromSDP := false
+			if rtpPort == 0 && rtcpPort == 0 && c.AnyPortEnable &&
+				medi.RTPPort > 0 && medi.RTPPort < 65535 {
+				bindRTPPort = medi.RTPPort
+				bindRTCPPort = medi.RTPPort + 1
+				bindFromSDP = true
+			}
+
 			udpRTPListener, udpRTCPListener, err = createUDPListenerPair(
 				c,
 				false,
 				nil,
-				net.JoinHostPort("", strconv.FormatInt(int64(rtpPort), 10)),
-				net.JoinHostPort("", strconv.FormatInt(int64(rtcpPort), 10)),
+				net.JoinHostPort("", strconv.FormatInt(int64(bindRTPPort), 10)),
+				net.JoinHostPort("", strconv.FormatInt(int64(bindRTCPPort), 10)),
 			)
 			if err != nil {
-				return nil, err
+				// if the port is taken, fall back to an ephemeral pair so that
+				// servers honoring client_port still work
+				if !bindFromSDP {
+					return nil, err
+				}
+				udpRTPListener, udpRTCPListener, err = createUDPListenerPair(
+					c,
+					false,
+					nil,
+					":0",
+					":0",
+				)
+				if err != nil {
+					return nil, err
+				}
 			}
 
 			th.Delivery = new(headers.TransportDeliveryUnicast)

@@ -1794,6 +1794,143 @@ func TestClientPlayAnyPort(t *testing.T) {
 	}
 }
 
+// TestClientPlaySdpPortIgnoresClientPort reproduces a server that ignores the
+// client-requested client_port and unicasts RTP to the port it declared in the
+// SDP m= line. Since any-port mode would otherwise bind an ephemeral port, the
+// client must instead bind the port declared in the SDP, or the packets never
+// reach its socket.
+func TestClientPlaySdpPortIgnoresClientPort(t *testing.T) {
+	l, err := net.Listen("tcp", "localhost:8554")
+	require.NoError(t, err)
+	defer l.Close()
+
+	const sdpPort = 23040
+
+	serverDone := make(chan struct{})
+	defer func() { <-serverDone }()
+	serverTerminate := make(chan struct{})
+	defer close(serverTerminate)
+
+	go func() {
+		defer close(serverDone)
+
+		nconn, err2 := l.Accept()
+		require.NoError(t, err2)
+		defer nconn.Close()
+		conn := conn.NewConn(bufio.NewReader(nconn), nconn)
+
+		req, err2 := conn.ReadRequest()
+		require.NoError(t, err2)
+		require.Equal(t, base.Options, req.Method)
+		require.NoError(t, conn.WriteResponse(&base.Response{
+			StatusCode: base.StatusOK,
+			Header: base.Header{
+				"Public": base.HeaderValue{strings.Join([]string{
+					string(base.Describe), string(base.Setup), string(base.Play),
+				}, ", ")},
+			},
+		}))
+
+		req, err2 = conn.ReadRequest()
+		require.NoError(t, err2)
+		require.Equal(t, base.Describe, req.Method)
+
+		medias := []*description.Media{testH264Media}
+		sdp := mediasToSDP(medias)
+		sdp = bytes.Replace(sdp, []byte("m=video 0 "),
+			[]byte("m=video "+strconv.Itoa(sdpPort)+" "), 1)
+
+		require.NoError(t, conn.WriteResponse(&base.Response{
+			StatusCode: base.StatusOK,
+			Header: base.Header{
+				"Content-Type": base.HeaderValue{"application/sdp"},
+				"Content-Base": base.HeaderValue{"rtsp://localhost:8554/teststream/"},
+			},
+			Body: sdp,
+		}))
+
+		req, err2 = conn.ReadRequest()
+		require.NoError(t, err2)
+		require.Equal(t, base.Setup, req.Method)
+
+		var th headers.Transport
+		require.NoError(t, th.Unmarshal(req.Header["Transport"]))
+
+		// Unlike a well-behaved server, this one ignores the client-requested
+		// client_port and unicasts RTP to the port declared in the SDP instead.
+		l1a, err2 := net.ListenPacket("udp", "localhost:13344")
+		require.NoError(t, err2)
+		defer l1a.Close()
+
+		require.NoError(t, conn.WriteResponse(&base.Response{
+			StatusCode: base.StatusOK,
+			Header: base.Header{
+				"Transport": headers.Transport{
+					Protocol:    headers.TransportProtocolUDP,
+					Delivery:    new(headers.TransportDeliveryUnicast),
+					ServerPorts: &[2]int{13344, 13345},
+					ClientPorts: th.ClientPorts,
+				}.Marshal(),
+			},
+		}))
+
+		dest := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: sdpPort}
+
+		send := func() {
+			// write errors (ICMP port unreachable while the client is not
+			// listening yet) are ignored and packets retransmitted
+			_, _ = l1a.WriteTo(testRTPPacketMarshaled, dest)
+		}
+
+		send()
+
+		req, err2 = conn.ReadRequest()
+		require.NoError(t, err2)
+		require.Equal(t, base.Play, req.Method)
+		require.NoError(t, conn.WriteResponse(&base.Response{StatusCode: base.StatusOK}))
+
+		for {
+			select {
+			case <-serverTerminate:
+				return
+
+			case <-time.After(100 * time.Millisecond):
+				send()
+			}
+		}
+	}()
+
+	packetRecv := make(chan struct{})
+
+	udpProto := ProtocolUDP
+	c := Client{
+		Protocol: &udpProto,
+		// pin UDP to prevent the automatic switch to TCP, so that the failing
+		// behavior surfaces as a test failure instead of a silent transport change
+		AnyPortEnable:         true,
+		UDPSourcePortRange:    [2]uint16{40000, 40001},
+		InitialUDPReadTimeout: 500 * time.Millisecond,
+		ReadTimeout:           1 * time.Second,
+	}
+
+	err = readAll(&c, "rtsp://localhost:8554/teststream",
+		func(medi *description.Media, _ format.Format, pkt *rtp.Packet) {
+			require.Equal(t, &testRTPPacket, pkt)
+			close(packetRecv)
+		})
+	require.NoError(t, err)
+	defer c.Close()
+
+	require.Eventually(t, func() bool {
+		select {
+		case <-packetRecv:
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, 50*time.Millisecond)
+}
+
 func TestClientPlayAutomaticProtocol(t *testing.T) {
 	t.Run("switch after status code", func(t *testing.T) {
 		l, err := net.Listen("tcp", "localhost:8554")
